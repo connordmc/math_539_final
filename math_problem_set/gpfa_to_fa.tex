@@ -1,0 +1,277 @@
+\documentclass[12pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\newtheorem{problem}{Problem}
+\newcommand{\hint}[1]{\par\smallskip\noindent\textcolor{gray}{\textit{Hint:} #1}}
+\newcommand{\solution}{\par\medskip\noindent\textbf{Solution.}\vspace{4cm}}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\N}{\mathcal{N}}
+\newcommand{\tr}{\operatorname{tr}}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\bx}{\bar{x}}
+\newcommand{\by}{\bar{y}}
+\newcommand{\bC}{\bar{C}}
+\newcommand{\bR}{\bar{R}}
+\newcommand{\bK}{\bar{K}}
+\newcommand{\bd}{\bar{d}}
+\DeclareMathOperator*{\argmax}{arg\,max}
+
+\title{Problem Set: GPFA Reduces to Static Factor Analysis}
+\author{Math 539 Final Project --- Companion Exercises}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section*{Purpose}
+The goal is to prove carefully that Gaussian-process factor analysis (GPFA)
+collapses to static factor analysis (FA) as every GP timescale
+$\tau_i \to 0$. The problems build up in order: first FA, then GPFA in stacked
+form, then the kernel limit, and finally the posterior, the likelihood and
+the M-step in the limit. Problems~7--9 are about interpretation and
+computation and connect to the C implementation (\texttt{gpfa/src/core}).
+The numerical counterpart of Problems~3--6 is
+\texttt{gpfa/tests/test\_fa\_limit.c}.
+
+\section*{Notation and standing assumptions}
+\begin{itemize}[nosep]
+  \item $q$ neurons, $p$ latent dimensions ($p<q$), $T$ time bins of width $\Delta$.
+        Time is measured in bins, so $t\in\{1,\dots,T\}$ and $\Delta=1$.
+  \item Observation model: $y_t \mid x_t \sim \N(Cx_t + d,\ R)$, with
+        $C\in\R^{q\times p}$, $d\in\R^q$ and $R=\diag(r_1,\dots,r_q)\succ 0$.
+  \item GPFA prior: the rows $x_{i,:}\in\R^T$ are independent, with
+        $x_{i,:}\sim\N(0,K_i)$ and
+        \[
+          K_i(t_1,t_2) = \sigma_{f,i}^2 \exp\!\Big(-\frac{(t_1-t_2)^2}{2\tau_i^2}\Big)
+                        + \sigma_{n,i}^2\,\delta_{t_1,t_2}.
+        \]
+  \item FA prior: $x_t \overset{\text{iid}}{\sim}\N(0,I_p)$ for each $t$.
+  \item $\otimes$ is the Kronecker product, and $M := C^\top R^{-1} C\in\R^{p\times p}$.
+\end{itemize}
+Useful facts that you may quote without proof: Gaussian conditioning, the
+mixed-product rule $(A\otimes B)(C\otimes D)=AC\otimes BD$,
+$(A\otimes B)^{-1}=A^{-1}\otimes B^{-1}$, $(A\otimes B)^\top=A^\top\otimes B^\top$,
+and $\log|A\otimes B| = m\log|A| + n\log|B|$ for $A\in\R^{n\times n}$ and $B\in\R^{m\times m}$.
+
+%======================================================================
+\begin{problem}[Static factor analysis]
+Consider one observation $y = Cx + d + \varepsilon$, with $x\sim\N(0,I_p)$,
+$\varepsilon\sim\N(0,R)$, and $x \perp \varepsilon$.
+\begin{enumerate}[label=(\alph*)]
+  \item Show that $y\sim\N(d,\ CC^\top + R)$.
+  \item By completing the square in $x$ in $\log p(x) + \log p(y\mid x)$, show that
+        \[
+          x\mid y \sim \N\big(\beta(y-d),\ (I_p+M)^{-1}\big),\qquad
+          \beta := (I_p+M)^{-1}C^\top R^{-1}.
+        \]
+  \item Prove the ``push-through'' identity $\beta = C^\top(CC^\top+R)^{-1}$.
+        Why is the left-hand form preferable when $q \gg p$?
+        \hint{Multiply both sides on the left by $(I_p+M)$ and on the right by $(CC^\top+R)$.}
+  \item (EM.) Let $\tilde x = [x;1]$ and $\Lambda = [C\ d]\in\R^{q\times(p+1)}$.
+        Given $N$ i.i.d.\ observations $y_1,\dots,y_N$, write the expected
+        complete-data log-likelihood
+        $\mathcal{Q}(\Lambda,R) = \sum_t \E\big[\log p(y_t\mid x_t) + \log p(x_t)\big]$,
+        where the expectation is under the posterior from (b). Show that
+        \[
+          \Lambda^{\text{new}} = \Big(\sum_t y_t\,\E[\tilde x_t]^\top\Big)
+                                 \Big(\sum_t \E[\tilde x_t\tilde x_t^\top]\Big)^{-1},
+          \quad
+          R^{\text{new}} = \frac1N\diag\Big(\sum_t y_ty_t^\top - \Lambda^{\text{new}}\E[\tilde x_t]\,y_t^\top\Big).
+        \]
+        \hint{Only $\log p(y_t\mid x_t)$ depends on $\Lambda, R$. Use
+        $\partial_\Lambda \tr(\Lambda^\top A \Lambda B) = A\Lambda B + A^\top\Lambda B^\top$.
+        For $R$, differentiate with respect to each $r_j^{-1}$.}
+  \item Which moments of the posterior did the updates in (d) actually need?
+        Keep the answer: it is the key to Problem~6.
+\end{enumerate}
+\end{problem}
+\solution
+
+%======================================================================
+\begin{problem}[GPFA in stacked form]
+Stack one trial \emph{time-major}: $\bx = [x_1;\dots;x_T]\in\R^{pT}$ and
+$\by=[y_1;\dots;y_T]\in\R^{qT}$.
+\begin{enumerate}[label=(\alph*)]
+  \item Show that $\by = \bC\bx + \bd + \bar\varepsilon$, with $\bC = I_T\otimes C$,
+        $\bd = \mathbf 1_T\otimes d$ and $\bar\varepsilon\sim\N(0,\bR)$, $\bR=I_T\otimes R$.
+  \item Let $\bK = \operatorname{Cov}(\bx)$. Show that the entry of $\bK$ for
+        (latent $i$, time $t_1$) and (latent $j$, time $t_2$) is
+        $\delta_{ij}\,K_i(t_1,t_2)$.
+  \item Repeat Problem~1(b) with prior $\N(0,\bK)$ in place of $\N(0,I)$ to obtain
+        \[
+          \bx\mid\by\sim\N\big(\Sigma\bC^\top\bR^{-1}(\by-\bd),\ \Sigma\big),\qquad
+          \Sigma = \big(\bK^{-1} + \bC^\top\bR^{-1}\bC\big)^{-1}.
+        \]
+  \item Show that $\bC^\top\bR^{-1}\bC = I_T\otimes M$.
+  \item (Reordering.) Let $P$ be the permutation that converts time-major to
+        \emph{latent-major} order $[x_{1,:};\dots;x_{p,:}]$. Show that
+        $P\bK P^\top = \operatorname{blkdiag}(K_1,\dots,K_p)$ and
+        $P(I_T\otimes M)P^\top = M\otimes I_T$.
+        \hint{$P$ is a commutation matrix: $P(A\otimes B)P^\top = B\otimes A$
+        for square $A$ and $B$ of matching sizes.}
+        (This is the ordering used in \texttt{estep.c}.)
+  \item Explain in one or two sentences why $\Sigma$ does not depend on $\by$,
+        and what that implies for trials of equal length.
+\end{enumerate}
+\end{problem}
+\solution
+
+%======================================================================
+\begin{problem}[The kernel limit $\tau\to 0$]
+Fix a latent $i$ and write $\tau=\tau_i$, $\sigma_f^2=\sigma_{f,i}^2$ and $\sigma_n^2=\sigma_{n,i}^2$.
+\begin{enumerate}[label=(\alph*)]
+  \item Show that for $t_1\neq t_2$ on the integer grid,
+        $0 < K_i(t_1,t_2) \le \sigma_f^2 e^{-1/(2\tau^2)}$, and conclude
+        $K_i \to (\sigma_f^2+\sigma_n^2)\,I_T$ entrywise as $\tau\to 0$.
+  \item Where did you use that the time points lie on a grid with
+        $|t_1 - t_2| \ge 1$? Explain what goes wrong if the time points are
+        allowed to be arbitrarily close, i.e.\ for the process viewed as a
+        function on $\R$. (A short qualitative answer about sample paths is fine.)
+  \item (Rate.) Use Gershgorin's theorem to show that
+        \[
+          \big\| K_i - (\sigma_f^2+\sigma_n^2) I_T \big\|_2
+          \le 2\sigma_f^2\sum_{k=1}^{\infty} e^{-k^2/(2\tau^2)}
+          \le \frac{2\sigma_f^2\, e^{-1/(2\tau^2)}}{1 - e^{-3/(2\tau^2)}}.
+        \]
+        How small must $\tau$ be (in bins) for this bound to be below $10^{-8}$?
+        \hint{Bound $e^{-k^2 a}\le e^{-a}\,(e^{-3a})^{k-1}$ for $k\ge1$, then sum the geometric series.}
+  \item With the convention $\sigma_f^2 = 1-\sigma_n^2$ used by Yu et al., conclude that
+        $K_i\to I_T$ for all $i$, and hence $\bK\to I_{pT}$.
+\end{enumerate}
+\end{problem}
+\solution
+
+%======================================================================
+\begin{problem}[The posterior factorizes over time]
+Assume $\bK = I_{pT}$, the limit from Problem~3.
+\begin{enumerate}[label=(\alph*)]
+  \item Show that $\Sigma = I_T\otimes (I_p + M)^{-1}$.
+  \item Show that the $t$-th $p$-block of the posterior mean is $\beta(y_t - d)$,
+        with $\beta$ as in Problem~1(b).
+  \item Conclude that $p(\bx\mid\by) = \prod_{t=1}^T p_{\text{FA}}(x_t\mid y_t)$.
+  \item The results above assumed $\bK$ is \emph{exactly} $I$. Argue that the
+        GPFA posterior mean and covariance \emph{converge} to the FA ones as
+        $\tau_1,\dots,\tau_p\to 0$.
+        \hint{The map $\bK\mapsto(\bK^{-1}+\bC^\top\bR^{-1}\bC)^{-1}$ is continuous on
+        the cone of positive definite matrices, and the limit $I$ lies inside the cone.}
+  \item Interpretation: in GPFA with $\tau > 0$, the estimate of $x_t$ uses
+        $y_s$ for $s\ne t$. What information is lost in the limit? Relate this
+        to ``smoothing'' in the two-stage approach.
+\end{enumerate}
+\end{problem}
+\solution
+
+%======================================================================
+\begin{problem}[The marginal likelihood splits]
+\begin{enumerate}[label=(\alph*)]
+  \item Show that $\by\sim\N(\bd,\ \bC\bK\bC^\top+\bR)$ in general.
+  \item With $\bK=I$, show that $\bC\bC^\top+\bR = I_T\otimes(CC^\top+R)$, and hence
+        \[
+          \log p_{\text{GPFA}}(\by) = \sum_{t=1}^T \log\N\big(y_t;\ d,\ CC^\top+R\big),
+        \]
+        which is the FA log-likelihood of $T$ i.i.d.\ observations.
+  \item (Determinant lemma, used in \texttt{estep.c}.) Prove that
+        \[
+          \log|\bC\bK\bC^\top+\bR| = \log|\bR| + \log|\bK| - \log|\Sigma|.
+        \]
+        \hint{$|A + UBV| = |B^{-1}+VA^{-1}U|\,|B|\,|A|$.}
+\end{enumerate}
+\end{problem}
+\solution
+
+%======================================================================
+\begin{problem}[The M-step reduces to FA's]
+For a dataset of trials $n=1,\dots,N_{\text{tr}}$, the GPFA expected
+complete-data log-likelihood is
+\[
+  \mathcal Q = \underbrace{\sum_{n,t}\E\big[\log p(y_{n,t}\mid x_{n,t})\big]}_{\mathcal Q_{\text{obs}}(C,d,R)}
+             + \sum_{i=1}^p \underbrace{\sum_n \E\big[\log \N(x_{n,i,:};0,K_i)\big]}_{\mathcal Q_i(\tau_i)}.
+\]
+\begin{enumerate}[label=(\alph*)]
+  \item Show that $\mathcal Q_{\text{obs}}$ depends on the posterior only through
+        the per-bin moments $\E[x_t]$ and $\E[x_tx_t^\top]$, \emph{for any}
+        $\tau$. Conclude that the GPFA updates for $C,d,R$ have exactly the form
+        of Problem~1(d); only the moments differ.
+  \item Using Problem~4, show that in the limit the moments equal the FA
+        moments, so one GPFA M-step equals one FA M-step.
+  \item Show that
+        \[
+          \frac{\partial\mathcal Q_i}{\partial\tau_i}
+          = \frac12\sum_n \tr\!\Big(\big(K_i^{-1}S_{n,i}K_i^{-1} - K_i^{-1}\big)\,
+            \frac{\partial K_i}{\partial\tau_i}\Big),
+          \qquad S_{n,i}=\E[x_{n,i,:}x_{n,i,:}^\top].
+        \]
+        \hint{$\partial\log|K| = \tr(K^{-1}\partial K)$ and $\partial K^{-1} = -K^{-1}(\partial K)K^{-1}$.}
+  \item Show that every entry of $\partial K_i/\partial\tau_i$ tends to $0$ as
+        $\tau_i\to 0$. What does this mean for gradient ascent started from a very
+        small $\tau$? Use it to justify initialising $\tau$ at about $100$~ms rather than near $0$.
+\end{enumerate}
+\end{problem}
+\solution
+
+%======================================================================
+\begin{problem}[Identifiability: scale and rotation]
+\begin{enumerate}[label=(\alph*)]
+  \item (Scale.) Show that replacing $(\sigma_{f,i}^2,\sigma_{n,i}^2, C_{:,i})$ by
+        $(c\,\sigma_{f,i}^2,\ c\,\sigma_{n,i}^2,\ C_{:,i}/\sqrt c)$ leaves the
+        distribution of $\by$ unchanged. Explain why one must fix
+        $\sigma_{f,i}^2+\sigma_{n,i}^2=1$ (or a similar convention).
+  \item (Rotation in FA.) Show that for any orthogonal $Q\in\R^{p\times p}$, the
+        FA models $(C,d,R)$ and $(CQ^\top,d,R)$ give the same distribution of $y$.
+  \item (Rotation in GPFA.) Let $A$ be invertible, and transform $x_t\mapsto Ax_t$
+        and $C\mapsto CA^{-1}$. Show that the transformed prior is still a GPFA
+        prior (independent latents with SE kernels and the convention above) if
+        $A$ is a signed permutation. If the $\tau_i$ are pairwise
+        distinct, argue that \emph{only} signed permutations work.
+        \hint{The transformed latents have cross-covariance
+        $\sum_k A_{ik}A_{jk}K_k$. For $i \neq j$ this must vanish
+        for all $(t_1,t_2)$. Use the linear independence of the functions
+        $s\mapsto e^{-s^2/(2\tau_k^2)}$ for distinct $\tau_k$.}
+  \item What happens to (c) in the limit $\tau_i\to0$? Connect your answer to (b).
+        This explains why GPFA latents are ``more identifiable'' than FA latents,
+        and why \texttt{gpfa\_orthonormalize} is a choice for plotting, not a
+        property of the model.
+\end{enumerate}
+\end{problem}
+\solution
+
+%======================================================================
+\begin{problem}[The opposite limit $\tau\to\infty$ (short)]
+\begin{enumerate}[label=(\alph*)]
+  \item Show that $K_i\to\sigma_f^2\mathbf 1\mathbf 1^\top + \sigma_n^2 I_T$ as $\tau_i\to\infty$.
+  \item Describe the prior samples $x_{i,:}$ in this limit. What does the model
+        become, intuitively, in terms of ``one latent value per trial''?
+  \item Summarise in a sentence: GPFA interpolates between which two models as $\tau$
+        ranges over $(0,\infty)$? Where should the learned $\tau$ for motor cortex sit?
+\end{enumerate}
+\end{problem}
+\solution
+
+%======================================================================
+\begin{problem}[Computation (bonus; ties to \texttt{estep.c} and \texttt{bench\_estep.c})]
+\begin{enumerate}[label=(\alph*)]
+  \item Prove the Woodbury form
+        $\Sigma = \bK - \bK\bC^\top(\bR+\bC\bK\bC^\top)^{-1}\bC\bK$.
+  \item Give the flop counts (leading order) for computing $\Sigma$ via the
+        direct formula and via Woodbury. For $q=150$, $p=8$ and $T=35$, which is cheaper?
+        Is there any setting of $q$ and $p$ for these data where Woodbury wins?
+  \item In static FA the useful direction is the \emph{opposite} one: show that
+        $(CC^\top+R)^{-1} = R^{-1}-R^{-1}C(I_p+M)^{-1}C^\top R^{-1}$, and
+        explain why that reduces a $q\times q$ inverse to a $p\times p$ one.
+  \item Each $K_i$ is symmetric Toeplitz. The Levinson--Durbin recursion solves
+        $K_i z = b$ in $O(T^2)$. Explain why this lowers the cost of forming
+        $\bK^{-1}$ but \emph{not} the asymptotic cost of $\Sigma$.
+  \item If a dataset has $N_{\text{tr}}$ trials, all of length $T$, compare the cost of
+        one E-step with and without sharing $\Sigma$ across trials.
+\end{enumerate}
+\end{problem}
+\solution
+
+\end{document}

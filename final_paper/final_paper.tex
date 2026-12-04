@@ -1,0 +1,68 @@
+\documentclass[12pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{url}
+\usepackage{soul}     % <-- needed for \hl
+\usepackage{xcolor}   % <-- for custom colors if you want
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{tikz}
+\usepackage{tikz-3dplot}
+\usepackage{makecell}
+\usepackage{subcaption}
+\usepackage{verbatim}
+\usepackage[english]{babel}
+\usepackage[autostyle, english = american]{csquotes}
+\usepackage{hyperref} % keep hyperref loaded last
+\newcommand{\Lagr}{\mathcal{L}}
+\newcommand{\Ham}{\mathcal{H}}
+\newcommand{\question}[1]{\begin{quote}\itshape #1\end{quote}}
+\DeclareMathOperator*{\argmin}{arg\,min}
+
+\setcounter{section}{-1} % so "Problem 0" is section 0
+\numberwithin{equation}{section}
+\MakeOuterQuote{"}
+\allowdisplaybreaks
+
+
+
+\title{Math 539 - Final Project} % maybe replace with an actual name
+\author{Connor McLaughlin}
+\date{\today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+
+\newpage
+\section{Introduction}
+Need to:
+\begin{enumerate}
+    \item Introduce neurons as high noise sensors
+    \item Introduce the intuitive interconnected-ness of neurons
+    \item Clearly follows the low rank, which lends itself to dimension reduction
+    \item Initial way to process is then obviously smoothing and then dimension reduction (but as separate steps)
+    \item The separate steps removes time variance between different neurons (slow operating neurons and fast operating neurons are subject to a single time window) also these windows are chosen ad hoc (i.e. not learned)
+    \item Can change it into a single step which is what GPFA is,
+\end{enumerate}
+
+What I implemented:
+\begin{enumerate}
+    \item arena allocator (for efficiency)
+    \item 
+\end{enumerate}
+
+\section{Kernel Comparison Metric and GPFA}
+
+\section{Experimental Setup}
+
+\section{Application of GPFA}
+
+\section{Limit of GPFA to Static GPFA}
+
+\section{Extension to Non-Linear Manifolds}
+
+As I was going through resources, I noticed that in the development of GPFA it was limited to time evolution on a linear subspace. I wanted to see how this changed if we extend the model of a singular neuron to a polynomial form:
+
+\end{document}
