@@ -35,7 +35,7 @@ CORE_SRC := $(wildcard src/core/*.c)
 CORE_OBJ := $(patsubst src/core/%.c,$(BUILD)/core/%.o,$(CORE_SRC))
 
 APPS    := train compare_baselines bench_estep kalman_eval
-TESTS   := test_linalg test_estep test_fa_limit
+TESTS   := test_arena test_linalg test_estep test_fa_limit
 
 APP_BINS  := $(addprefix $(BUILD)/,$(APPS))
 TEST_BINS := $(addprefix $(BUILD)/,$(TESTS))
