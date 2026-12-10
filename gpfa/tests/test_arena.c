@@ -348,6 +348,227 @@ TEST(test_abort_paths)
     CHECK(dies_with_abort(do_bad_align, NULL));
 }
 
+/* ---- size overflow ------------------------------------------------------ */
+
+/* offset + size must not wrap around 2^64 and sneak under the cap check.
+ * With pos = 8, size = 2^64 - 8 gives new_pos = 0 after wraparound. */
+static void do_push_size_overflow(void *unused)
+{
+    (void)unused;
+    Arena a = arena_create(MB(1));
+    arena_push(&a, 8, 1);
+    arena_push(&a, UINT64_MAX - 7, 1);
+}
+
+TEST(test_push_size_overflow_aborts)
+{
+    CHECK(dies_with_abort(do_push_size_overflow, NULL));
+}
+
+/* The realistic way to hit the overflow: a bad (negative) i32 dimension.
+ * sizeof(f64) * (u64)-1 == 2^64 - 8. */
+static void do_push_array_negative(void *unused)
+{
+    (void)unused;
+    Arena a = arena_create(MB(1));
+    arena_push(&a, 8, 1);
+    i32 n = -1;
+    f64 *x = PUSH_ARRAY(&a, f64, n);
+    (void)x;
+}
+
+TEST(test_push_array_negative_count_aborts)
+{
+    CHECK(dies_with_abort(do_push_array_negative, NULL));
+}
+
+/* ---- alignment beyond a page -------------------------------------------- */
+
+TEST(test_align_larger_than_page)
+{
+    Arena a = arena_create(MB(1));
+    u64 aligns[] = { 8192, 65536 };
+
+    for (size_t i = 0; i < ARRAY_COUNT(aligns); i++) {
+        arena_push(&a, 3, 1);               /* knock pos off alignment */
+        u8 *p = arena_push(&a, 10, aligns[i]);
+        CHECK(IS_ALIGNED(p, aligns[i]));
+        CHECK(a.pos == (u64)(p - a.base) + 10);
+    }
+    arena_destroy(&a);
+}
+
+/* ---- large reserve is lazy ---------------------------------------------- */
+
+/* The design relies on reserving GBs being free until touched. Reserve the
+ * real default, then touch only the first and last byte (two pages). */
+TEST(test_large_reserve_lazy)
+{
+    Arena a = arena_create(ARENA_DEFAULT_RESERVE);
+    CHECK(a.base != NULL);
+    CHECK(a.cap >= ARENA_DEFAULT_RESERVE);
+
+    u8 *p = arena_push(&a, a.cap, 1);
+    p[0] = 1;
+    p[a.cap - 1] = 2;
+    CHECK(p[0] == 1 && p[a.cap - 1] == 2);
+
+    arena_destroy(&a);
+}
+
+/* ---- debug poisoning ---------------------------------------------------- */
+
+TEST(test_debug_poison_after_pop)
+{
+#ifdef GPFA_DEBUG
+    Arena a = arena_create(MB(1));
+    arena_push(&a, 100, 64);
+    u64 mark = arena_pos(&a);
+
+    f64 *x = PUSH_ARRAY(&a, f64, 8);
+    for (int i = 0; i < 8; i++) x[i] = 1.0;
+    arena_pop_to(&a, mark);
+
+    u8 *bytes = (u8 *)x;
+    int all_ff = 1;
+    for (size_t i = 0; i < 8 * sizeof(f64); i++) all_ff &= (bytes[i] == 0xFF);
+    CHECK(all_ff);
+    CHECK(isnan(x[0]));                     /* use-after-pop reads NaN */
+
+    arena_destroy(&a);
+#endif
+    /* Without GPFA_DEBUG there is no poisoning; nothing to check. */
+}
+
+/* ---- scratch: conflict rule --------------------------------------------- */
+
+TEST(test_scratch_get_both_directions)
+{
+    scratch_init(MB(1));
+
+    ArenaTemp t0 = scratch_get(NULL, 0);
+    Arena *a0 = t0.arena;
+    CHECK(a0 != NULL);
+    if (!a0) { scratch_shutdown(); return; }
+    temp_end(t0);
+
+    /* Conflict {a0} -> the other one. */
+    ArenaTemp t1 = scratch_get(&a0, 1);
+    Arena *a1 = t1.arena;
+    CHECK(a1 != NULL && a1 != a0);
+    if (!a1) { scratch_shutdown(); return; }
+    temp_end(t1);
+
+    /* Conflict {a1} -> back to a0. */
+    ArenaTemp t2 = scratch_get(&a1, 1);
+    CHECK(t2.arena == a0);
+    if (t2.arena) temp_end(t2);
+
+    scratch_shutdown();
+}
+
+static void do_scratch_two_conflicts(void *unused)
+{
+    (void)unused;
+    scratch_init(MB(1));
+    ArenaTemp t0 = scratch_get(NULL, 0);
+    Arena *a0 = t0.arena;
+    ArenaTemp t1 = scratch_get(&a0, 1);
+    Arena *both[2] = { a0, t1.arena };
+    scratch_get(both, 2);                   /* no scratch arena left: must abort */
+}
+
+TEST(test_scratch_get_two_conflicts_aborts)
+{
+    CHECK(dies_with_abort(do_scratch_two_conflicts, NULL));
+}
+
+/* scratch_get must behave like temp_begin (save the current pos), NOT clear
+ * the arena, or it would destroy a caller's live temporaries. */
+TEST(test_scratch_get_preserves_existing_pos)
+{
+    scratch_init(MB(1));
+
+    ArenaTemp t1 = scratch_get(NULL, 0);
+    CHECK(t1.arena != NULL);
+    if (!t1.arena) { scratch_shutdown(); return; }
+
+    u8 *live = arena_push(t1.arena, 100, 64);
+    memset(live, 0x5A, 100);
+    u64 live_pos = t1.arena->pos;
+
+    ArenaTemp t2 = scratch_get(NULL, 0);
+    CHECK(t2.arena != NULL);
+    if (!t2.arena) { temp_end(t1); scratch_shutdown(); return; }
+    CHECK(t2.pos == t2.arena->pos);
+    if (t2.arena == t1.arena) CHECK(t2.pos == live_pos);
+
+    arena_push(t2.arena, 500, 64);
+    temp_end(t2);
+
+    CHECK(t1.arena->pos == live_pos);
+    int intact = 1;
+    for (int i = 0; i < 100; i++) intact &= (live[i] == 0x5A);
+    CHECK(intact);
+
+    temp_end(t1);
+    CHECK(t1.arena->pos == t1.pos);
+
+    scratch_shutdown();
+}
+
+/* ---- scratch: nested calls (the reason there are two) ------------------- */
+
+/* "linalg" level: wants scratch, writes its result to `out`. */
+static f64 *inner_sum(Arena *out, int n)
+{
+    ArenaTemp s = scratch_get(&out, 1);
+    CHECK(s.arena != NULL && s.arena != out);
+    if (!s.arena) return NULL;
+
+    f64 *tmp = PUSH_ARRAY(s.arena, f64, n);
+    for (int i = 0; i < n; i++) tmp[i] = 1.0;
+
+    f64 *res = PUSH_ARRAY(out, f64, 1);
+    res[0] = 0.0;
+    for (int i = 0; i < n; i++) res[0] += tmp[i];
+
+    temp_end(s);
+    CHECK(s.arena->pos == s.pos);
+    return res;
+}
+
+/* "E-step" level: uses scratch A, and passes A as `out` to inner_sum. */
+TEST(test_scratch_nested_calls)
+{
+    scratch_init(MB(16));
+
+    ArenaTemp A = scratch_get(NULL, 0);
+    CHECK(A.arena != NULL);
+    if (!A.arena) { scratch_shutdown(); return; }
+
+    f64 *mine = PUSH_ARRAY(A.arena, f64, 16);
+    for (int i = 0; i < 16; i++) mine[i] = 42.0;
+
+    f64 *res = inner_sum(A.arena, 256);
+    CHECK(res != NULL);
+    if (res) {
+        CHECK(res[0] == 256.0);
+        /* res must still be live in A (inner's temp_end must not free it). */
+        CHECK((u8 *)res >= A.arena->base);
+        CHECK((u8 *)(res + 1) <= A.arena->base + A.arena->pos);
+    }
+
+    int intact = 1;
+    for (int i = 0; i < 16; i++) intact &= (mine[i] == 42.0);
+    CHECK(intact);
+
+    temp_end(A);
+    CHECK(A.arena->pos == A.pos);
+
+    scratch_shutdown();
+}
+
 int main(void)
 {
     RUN(test_create_fields);
@@ -368,5 +589,14 @@ int main(void)
     RUN(test_scratch_get);
     RUN(test_scratch_pattern_keeps_result);
     RUN(test_abort_paths);
+    RUN(test_push_size_overflow_aborts);
+    RUN(test_push_array_negative_count_aborts);
+    RUN(test_align_larger_than_page);
+    RUN(test_large_reserve_lazy);
+    RUN(test_debug_poison_after_pop);
+    RUN(test_scratch_get_both_directions);
+    RUN(test_scratch_get_two_conflicts_aborts);
+    RUN(test_scratch_get_preserves_existing_pos);
+    RUN(test_scratch_nested_calls);
     return test_report();
 }
