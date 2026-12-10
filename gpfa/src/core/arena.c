@@ -44,7 +44,9 @@ void arena_destroy(Arena *a)
 	memset(a, 0, sizeof(*a));	// zero the struct (not the local pointer)
 }
 
-/* check an aligned spot after the last alloc
+/* u64 size: size of desired allocation
+ * u64 align: power of 2 to align to
+ * check an aligned spot after the last alloc
  * update pos
  * update peak if needed */
 void *arena_push(Arena *a, u64 size, u64 align)
@@ -52,13 +54,15 @@ void *arena_push(Arena *a, u64 size, u64 align)
 	ASSERT(align != 0 && (align & (align - 1)) == 0);	// power of two
 	u64 cur = (u64)(a->base + a->pos);
 	u64 aligned = (cur + (align - 1)) & ~(align -1); // bump up to align then round down
-	u64 new_pos = (aligned - (u64)a->base) + size;
-	if (new_pos > a->cap) {
+	u64 off = aligned - (u64)a->base;
+	if (off > a->cap || size > a->cap - off) {
 		fprintf(stderr, "arena out of memory: requested %llu (align %llu), pos %llu, cap %llu\n",
 		        (unsigned long long)size, (unsigned long long)align,
 		        (unsigned long long)a->pos, (unsigned long long)a->cap);
 		abort();
 	}
+
+	u64 new_pos = off + size;
 	a->pos  = new_pos;
 	a->peak = MAX(a->peak, new_pos);
 	return (void*) aligned;
@@ -101,7 +105,14 @@ void arena_clear(Arena *a)
     // per EM iteration, because reusing warm pages is exactly what we want.
 }
 
-/* temp arenas are used to free things, start a temp arena */
+/* ==============================
+ * Below is the section outlining the scratch arenas
+ * 		a scratch arena is for temporary work
+ * 		g_scratch is the global scratch arenas
+ * ==============================
+ */
+
+/* ArenaTemp are to save a position in an arena for easy reuse in scratch arenas */
 ArenaTemp temp_begin(Arena *a)
 {
     ArenaTemp t = {0};
@@ -110,6 +121,7 @@ ArenaTemp temp_begin(Arena *a)
     return t;
 }
 
+/* bump back to stored pos */
 void temp_end(ArenaTemp t)
 {
 	arena_pop_to(t.arena, t.pos);
@@ -129,17 +141,21 @@ void scratch_shutdown(void)
 
 ArenaTemp scratch_get(Arena **conflicts, int n_conflicts)
 {
-    ArenaTemp t = {0};
 	for (int i = 0; i < 2; i++) {
+		Arena *candidate = &g_scratch[i];
+		int conflicted = 0;
 		for (int j = 0; j < n_conflicts; j++) {
-			if (&g_scratch[i] == conflicts[j]) {
+			if (conflicts[j] == candidate) {
+				conflicted = 1;
 				break;
 			}
-		
-    // Step 1: For i in {0, 1}:
-    //            if &g_scratch[i] is not equal to any conflicts[k], pick it.
-    // Step 2: ASSERT that one was found. More than one conflict means the call
-    //         graph needs a 3rd scratch arena.
-    // Step 3: return temp_begin(&g_scratch[i]).
-    return t;
+		}
+		if (!conflicted) {
+			return temp_begin(candidate);
+		}
+	}
+
+	ASSERT(0 && "scratch_get: no non-conflicting scratch arena");
+	ArenaTemp none = {0};
+	return none;	
 }
