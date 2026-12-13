@@ -36,12 +36,17 @@ CORE_SRC := $(wildcard src/core/*.c)
 CORE_OBJ := $(patsubst src/core/%.c,$(BUILD)/core/%.o,$(CORE_SRC))
 
 APPS    := train compare_baselines bench_estep kalman_eval
-TESTS   := test_arena test_rng test_linalg test_estep test_fa_limit
+TESTS   := test_arena test_rng test_timer test_linalg test_estep test_fa_limit
 
 APP_BINS  := $(addprefix $(BUILD)/,$(APPS))
 TEST_BINS := $(addprefix $(BUILD)/,$(TESTS))
 
 .PHONY: all test clean
+
+# Keep build/core/*.o after `make test-xxx`. Objects made only on the way to a
+# pattern-rule target count as "intermediate", and make would delete them,
+# forcing a full recompile next time.
+.SECONDARY:
 all: $(APP_BINS) $(TEST_BINS)
 
 $(BUILD)/core/%.o: src/core/%.c $(wildcard src/core/*.h) | $(BUILD)/core
