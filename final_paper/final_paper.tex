@@ -53,6 +53,16 @@ What I implemented:
     \item 
 \end{enumerate}
 
+\section{List of everything implemented - arena allocator not included}
+\subsection{rng}
+xoshiro256 is used to generate as a PRNG for uniform variables given a seed. This is done because of the speed of xoshiro.
+This is then used with Box-Muller to get random samples from a normal distribution. 
+The Box-Muller transformation is a way to convert uniformly distributed variables into normally distributed variables by mapping the uniform to polar coordinates then finding $z_1 = r\cos(\theta)$ and $z_2 = r\sin(\theta)$
+Where $r = \sqrt{-2\ln(u_1)}$, taken from setting $r^2 = 2E$ where E is an exponential distribution, and $\theta = 2\pi u_2$
+
+Testing for rng is in test_rng, which checks the xoshiro output against published reference values for a known state, uniform in [0, 1), checks mean and var over $10^6$ draws and that the shuffle is a permutation.
+An option for higher time efficiency in generatig the gaussian uniform variables is by generating $z_1$ and $z_2$ caching $z_2$ and then returning that upon a second call. The cost is that you now need to cache a second variable.
+
 \section{Kernel Comparison Metric and GPFA}
 
 \section{Experimental Setup}
