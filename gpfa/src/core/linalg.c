@@ -46,125 +46,213 @@
 /* allocation / basic ops                                                    */
 /* ======================================================================== */
 
+/*
+ * Conventions for this section (decided in Phase 1a):
+ *   - New matrices get stride = rows (no padding): a full matrix is one
+ *     contiguous block. Padding to 64 B columns is a Phase 7 experiment.
+ *   - Loops run j (column) outside, i (row) inside, so the inner loop walks
+ *     down a column with stride 1 (column-major, see types.h).
+ *   - Shapes are ASSERTed; ASSERT stays on in -O3 builds.
+ */
+
+/* rows x cols matrix from arena `a`, contents uninitialized. The caller picks
+ * the arena, and so the lifetime: perm (params), iter (one EM iteration) or
+ * scratch (inside one function). */
 Mat mat_push(Arena *a, i32 rows, i32 cols)
 {
-    Mat m = {0};
-    // m.rows = rows; m.cols = cols; m.stride = rows;
-    // m.data = PUSH_ARRAY(a, f64, (u64)rows * cols);
-    //
-    // Optional: round stride up to a multiple of 8 doubles (64 B), so every
-    // column starts cache-line aligned. That helps SIMD and blocked GEMM.
+    ASSERT(rows >= 0 && cols >= 0);
+    Mat m = {rows, cols, rows, PUSH_ARRAY(a, f64, (u64)rows * (u64)cols)};
     return m;
 }
 
 Mat mat_push_zero(Arena *a, i32 rows, i32 cols)
 {
-    Mat m = {0};
-    // Same as mat_push, but use PUSH_ARRAY_ZERO.
+    ASSERT(rows >= 0 && cols >= 0);
+    Mat m = {rows, cols, rows, PUSH_ARRAY_ZERO(a, f64, (u64)rows * (u64)cols)};
     return m;
 }
 
 Mat mat_push_identity(Arena *a, i32 n)
 {
-    Mat m = {0};
-    // m = mat_push_zero(a, n, n); for i: MAT(m,i,i) = 1.0;
+    Mat m = mat_push_zero(a, n, n);
+    for (i32 i = 0; i < n; i++) MAT(m, i, i) = 1.0;
     return m;
 }
 
+/* A fresh contiguous copy. src may be a strided view; the copy has stride = rows. */
 Mat mat_push_copy(Arena *a, Mat src)
 {
-    Mat m = {0};
-    // m = mat_push(a, src.rows, src.cols); mat_copy(m, src);
+    Mat m = mat_push(a, src.rows, src.cols);
+    mat_copy(m, src);
     return m;
 }
 
 Vec vec_push(Arena *a, i32 n)
 {
-    Vec v = {0};
-    // v.n = n; v.data = PUSH_ARRAY(a, f64, n);
+    ASSERT(n >= 0);
+    Vec v = {n, PUSH_ARRAY(a, f64, n)};
     return v;
 }
 
 Vec vec_push_zero(Arena *a, i32 n)
 {
-    Vec v = {0};
-    // v.n = n; v.data = PUSH_ARRAY_ZERO(a, f64, n);
+    ASSERT(n >= 0);
+    Vec v = {n, PUSH_ARRAY_ZERO(a, f64, n)};
     return v;
 }
 
+/* dst = src. Copied column by column because dst and src may have different
+ * strides (e.g. copying a sub-block view into a fresh matrix). Partially
+ * overlapping views are not supported (memcpy). */
 void mat_copy(Mat dst, Mat src)
 {
-    // ASSERT shapes match. For each column j: memcpy(&MAT(dst,0,j),
-    // &MAT(src,0,j), rows * sizeof(f64)). Copy column by column because the
-    // strides may differ.
+    ASSERT(dst.rows == src.rows && dst.cols == src.cols);
+    if (dst.data == src.data && dst.stride == src.stride) return;  /* same view */
+    for (i32 j = 0; j < src.cols; j++)
+        memcpy(&MAT(dst, 0, j), &MAT(src, 0, j), (size_t)src.rows * sizeof(f64));
 }
 
+/* m = 0. One memset when the matrix is contiguous, else one per column (a
+ * view with stride > rows must not touch the gap rows between its columns). */
 void mat_set_zero(Mat m)
 {
-    // memset per column (or one memset if stride == rows).
+    if (m.stride == m.rows) {
+        memset(m.data, 0, (size_t)m.rows * (size_t)m.cols * sizeof(f64));
+        return;
+    }
+    for (i32 j = 0; j < m.cols; j++)
+        memset(&MAT(m, 0, j), 0, (size_t)m.rows * sizeof(f64));
 }
 
+/* m *= s */
 void mat_scale(Mat m, f64 s)
 {
-    // for j, for i: MAT(m,i,j) *= s;
+    for (i32 j = 0; j < m.cols; j++)
+        for (i32 i = 0; i < m.rows; i++)
+            MAT(m, i, j) *= s;
 }
 
+/* y += alpha * x  (BLAS "axpy", element-wise on matrices) */
 void mat_axpy(Mat y, f64 alpha, Mat x)
 {
-    // for j, for i: MAT(y,i,j) += alpha * MAT(x,i,j);
+    ASSERT(y.rows == x.rows && y.cols == x.cols);
+    for (i32 j = 0; j < y.cols; j++)
+        for (i32 i = 0; i < y.rows; i++)
+            MAT(y, i, j) += alpha * MAT(x, i, j);
 }
 
+/* dst = src^T. If dst and src are the same square matrix, transpose in place
+ * by swapping m[i,j] <-> m[j,i] for j > i (each pair swapped once). The
+ * out-of-place loop would overwrite entries before reading them. Non-square
+ * in-place transpose (the shape changes) is not supported.
+ * OPTIMIZATION (Phase 7): 8x8 tiles, since one side is always a strided walk. */
 void mat_transpose(Mat dst, Mat src)
 {
-    // ASSERT dst is src.cols x src.rows. dst[j,i] = src[i,j].
-    // OPTIMIZATION: transpose in 8x8 tiles to avoid cache thrashing on large matrices.
+    ASSERT(dst.rows == src.cols && dst.cols == src.rows);
+    if (dst.data == src.data) {
+        ASSERT(src.rows == src.cols && dst.stride == src.stride);
+        for (i32 j = 1; j < src.cols; j++)
+            for (i32 i = 0; i < j; i++) {
+                f64 tmp = MAT(src, i, j);
+                MAT(src, i, j) = MAT(src, j, i);
+                MAT(src, j, i) = tmp;
+            }
+        return;
+    }
+    for (i32 j = 0; j < src.cols; j++)
+        for (i32 i = 0; i < src.rows; i++)
+            MAT(dst, j, i) = MAT(src, i, j);
 }
 
+/* m += s * I. Builds the sigma_n^2 * delta(t1,t2) term of the SE kernel
+ * (Yu et al. Eq. 3); also used for jitter (K + eps I) and the R floor. */
 void mat_diag_add(Mat m, f64 s)
 {
-    // for i < min(rows, cols): MAT(m,i,i) += s;
-    // Used for jitter (K + eps I) and the R variance floor.
+    i32 n = MIN(m.rows, m.cols);
+    for (i32 i = 0; i < n; i++) MAT(m, i, i) += s;
 }
 
+/* m = (m + m^T) / 2. Rounding breaks the exact symmetry of computed
+ * covariances (e.g. E-step posteriors, §2); Cholesky then sees a slightly
+ * non-symmetric matrix. Only the strict upper triangle is visited. */
 void mat_symmetrize(Mat m)
 {
-    // For j > i: v = 0.5*(m[i,j] + m[j,i]); m[i,j] = m[j,i] = v;
-    // Call this after computing posterior covariances: rounding error breaks
-    // exact symmetry, and chol_inplace on a slightly non-symmetric matrix can
-    // fail or drift.
+    ASSERT(m.rows == m.cols);
+    for (i32 j = 1; j < m.cols; j++)
+        for (i32 i = 0; i < j; i++) {
+            f64 v = 0.5 * (MAT(m, i, j) + MAT(m, j, i));
+            MAT(m, i, j) = v;
+            MAT(m, j, i) = v;
+        }
 }
 
+/* tr(m) = sum_i m[i,i] */
 f64 mat_trace(Mat m)
 {
-    // sum_i m[i,i]
-    return 0.0;
+    ASSERT(m.rows == m.cols);
+    f64 s = 0.0;
+    for (i32 i = 0; i < m.rows; i++) s += MAT(m, i, i);
+    return s;
 }
 
+/* tr(A B) = sum_{i,j} A[i,j] * B[j,i], in O(nm) without forming A B (which
+ * would be O(n^2 m)). A is n x m, B is m x n. B is read along rows (strided);
+ * fine at our sizes. Used for the trace terms of the GPFA likelihood and the
+ * tau gradient (J. Neurophysiol. appendix). */
 f64 mat_trace_prod(Mat A, Mat B)
 {
-    // tr(A B) = sum_{i,j} A[i,j] * B[j,i]   : O(n^2) instead of O(n^3).
-    // If B is symmetric this is sum_{i,j} A[i,j] B[i,j] (elementwise dot),
-    // which walks both matrices column-wise and is cache friendly.
-    // Used in the tau gradient:  tr( (K^{-1} S K^{-1} - K^{-1}) dK/dtau ).
-    return 0.0;
+    ASSERT(A.rows == B.cols && A.cols == B.rows);
+    f64 s = 0.0;
+    for (i32 j = 0; j < A.cols; j++)
+        for (i32 i = 0; i < A.rows; i++)
+            s += MAT(A, i, j) * MAT(B, j, i);
+    return s;
 }
 
+/* ||A - B||_F = sqrt(sum (A[i,j] - B[i,j])^2). Used by tests to compare variants. */
 f64 mat_frobenius_diff(Mat A, Mat B)
 {
-    // sqrt( sum (A[i,j] - B[i,j])^2 ). Used by the tests to compare variants.
-    return 0.0;
+    ASSERT(A.rows == B.rows && A.cols == B.cols);
+    f64 s = 0.0;
+    for (i32 j = 0; j < A.cols; j++)
+        for (i32 i = 0; i < A.rows; i++) {
+            f64 d = MAT(A, i, j) - MAT(B, i, j);
+            s += d * d;
+        }
+    return sqrt(s);
 }
 
+/* Debug print: name, shape, then at most 8x8 entries ("..." marks the rest). */
 void mat_print(const char *name, Mat m)
 {
-    // Print name and shape, then up to 8x8 entries with %10.4g. Debug only.
+    enum { MAX_SHOW = 8 };
+    printf("%s (%d x %d):\n", name ? name : "Mat", m.rows, m.cols);
+    i32 nr = MIN(m.rows, MAX_SHOW), nc = MIN(m.cols, MAX_SHOW);
+    for (i32 i = 0; i < nr; i++) {
+        for (i32 j = 0; j < nc; j++) printf(" %10.4g", MAT(m, i, j));
+        printf(m.cols > MAX_SHOW ? "  ...\n" : "\n");
+    }
+    if (m.rows > MAX_SHOW) printf("  ...\n");
 }
 
+/* x . y with Kahan (compensated) summation. `c` carries the low-order bits
+ * lost when each term is added to the running sum, and they are fed back
+ * into the next term. Summation error is O(eps) instead of O(n eps), for
+ * about 4 flops per term instead of 2. Only the summation is compensated:
+ * each product x[i]*y[i] is still rounded once.
+ * Requires strict IEEE arithmetic: -ffast-math would let the compiler
+ * simplify c = (t - s) - yi to 0 and silently remove the compensation. */
 f64 vec_dot(Vec x, Vec y)
 {
-    // sum_i x[i] y[i]. For accuracy on long vectors, consider pairwise or
-    // Kahan summation (the likelihood adds up many terms).
-    return 0.0;
+    ASSERT(x.n == y.n);
+    f64 s = 0.0, c = 0.0;
+    for (i32 i = 0; i < x.n; i++) {
+        f64 yi = x.data[i] * y.data[i] - c;
+        f64 t = s + yi;
+        c = (t - s) - yi;
+        s = t;
+    }
+    return s;
 }
 
 /* ======================================================================== */
