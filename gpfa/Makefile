@@ -2,6 +2,7 @@
 #
 #   make                 build all apps + tests (optimized)
 #   make test            build and run the tests
+#   make test-rng        build and run one suite (test-arena, test-linalg, ...)
 #   make DEBUG=1 test    -O0 -g with AddressSanitizer + UBSan (catches arena overruns)
 #   make ACCEL=1 ...     also compile the Apple Accelerate reference paths
 #                        (only used to cross-check / benchmark your own linalg)
@@ -35,7 +36,7 @@ CORE_SRC := $(wildcard src/core/*.c)
 CORE_OBJ := $(patsubst src/core/%.c,$(BUILD)/core/%.o,$(CORE_SRC))
 
 APPS    := train compare_baselines bench_estep kalman_eval
-TESTS   := test_arena test_linalg test_estep test_fa_limit
+TESTS   := test_arena test_rng test_linalg test_estep test_fa_limit
 
 APP_BINS  := $(addprefix $(BUILD)/,$(APPS))
 TEST_BINS := $(addprefix $(BUILD)/,$(TESTS))
@@ -57,6 +58,10 @@ $(BUILD) $(BUILD)/core:
 
 test: $(TEST_BINS)
 	@for t in $(TEST_BINS); do echo "== $$t"; ./$$t || exit 1; done
+
+# Run one test suite: `make test-rng` builds and runs build/test_rng.
+test-%: $(BUILD)/test_%
+	./$<
 
 clean:
 	rm -rf $(BUILD)
