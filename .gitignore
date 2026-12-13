@@ -1,0 +1,8 @@
+# Build output (object files and test/app binaries). Rebuild with `make`.
+gpfa/build/
+
+# Claude Code project instructions (local only)
+CLAUDE.md
+
+# macOS Finder metadata
+.DS_Store
