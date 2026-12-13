@@ -58,11 +58,11 @@ python scripts/compare_elephant.py --data data/mc_maze.npz --params results/run1
 Work top to bottom. Every item ends with a "done when" check, so you know it works before moving on. Delete items as you finish them.
 
 ### Phase 0: foundations
-- [ ] `arena.c`: `arena_create` (mmap), `arena_push`/`_zero` (64 B align), `pop_to`, `clear`, `temp_begin/end`, `scratch_init/get`.
+- [x] `arena.c`: `arena_create` (mmap), `arena_push`/`_zero` (64 B align), `pop_to`, `clear`, `temp_begin/end`, `scratch_init/get`.
   *Done when:* `test_arena_basics` checks alignment, pop/restore, and that `scratch_get` avoids its conflicts. It must be clean under `make DEBUG=1 test`.
-- [ ] `rng.c`: splitmix seeding, xoshiro256**, uniform, normal, shuffle.
+- [x] `rng.c`: splitmix seeding, xoshiro256**, uniform, normal, shuffle.
   *Done when:* the mean and variance of 1e6 normals are close to 0 and 1.
-- [ ] `timer.c`: `timer_now`, `timer_stat_add/print`.
+- [x] `timer.c`: `timer_now`, `timer_stat_add/print`.
 
 ### Phase 1: linear algebra (plain loops first, no optimization yet)
 - [ ] `mat_push*`, `vec_push*`, `mat_copy`, `mat_set_zero`, `mat_scale`, `mat_axpy`, `mat_transpose`, `mat_diag_add`, `mat_symmetrize`, `mat_trace`, `mat_trace_prod`, `mat_frobenius_diff`, `vec_dot`, `mat_print`.
