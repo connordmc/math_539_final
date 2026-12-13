@@ -18,4 +18,8 @@ f64  rng_normal(Rng *r);          /* N(0,1) via Box–Muller or Marsaglia   */
 i32  rng_range(Rng *r, i32 n);    /* uniform integer in [0, n)            */
 void rng_shuffle_i32(Rng *r, i32 *a, i32 n);  /* Fisher–Yates          */
 
+static inline u64 rotl64(u64 x, int n) {
+	n &= 63;
+	return (x << n) | (x >> ((64 -n) & 63));
+}
 #endif /* GPFA_RNG_H */
