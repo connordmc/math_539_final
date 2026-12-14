@@ -65,10 +65,10 @@ Work top to bottom. Every item ends with a "done when" check, so you know it wor
 - [x] `timer.c`: `timer_now`, `timer_stat_add/print`.
 
 ### Phase 1: linear algebra (plain loops first, no optimization yet)
-- [ ] `mat_push*`, `vec_push*`, `mat_copy`, `mat_set_zero`, `mat_scale`, `mat_axpy`, `mat_transpose`, `mat_diag_add`, `mat_symmetrize`, `mat_trace`, `mat_trace_prod`, `mat_frobenius_diff`, `vec_dot`, `mat_print`.
-- [ ] `gemm` (all 4 transpose cases), `gemv`, `syrk_t`, `mat_scale_rows/cols`.
+- [x] `mat_push*`, `vec_push*`, `mat_copy`, `mat_set_zero`, `mat_scale`, `mat_axpy`, `mat_transpose`, `mat_diag_add`, `mat_symmetrize`, `mat_trace`, `mat_trace_prod`, `mat_frobenius_diff`, `vec_dot`, `mat_print`.
+- [x] `gemm` (all 4 transpose cases), `gemv`, `syrk_t`, `mat_scale_rows/cols`.
   *Done when:* `test_gemm_small` and `test_gemm_random_vs_reference` pass, including odd sizes.
-- [ ] `chol_inplace`, `trsm_lower`, `trsm_lower_t`, `chol_solve`, `chol_logdet`, `chol_inverse`, `spd_inverse_logdet` (with a jitter retry).
+- [x] `chol_inplace`, `trsm_lower`, `trsm_lower_t`, `chol_solve`, `chol_logdet`, `chol_inverse`, `spd_inverse_logdet` (no jitter retry: decided against, see implementation_notes §4c).
   *Done when:* `test_cholesky` and `test_solves_and_inverse` pass.
 - [ ] `sym_eigen_jacobi` (cyclic Jacobi, sorted descending).
   *Done when:* `test_jacobi_eigen` passes.

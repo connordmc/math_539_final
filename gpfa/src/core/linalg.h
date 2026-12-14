@@ -52,6 +52,9 @@ f64  vec_dot(Vec x, Vec y);
 
 /* C = alpha * op(A) * op(B) + beta * C */
 void gemm(f64 alpha, Mat A, Trans ta, Mat B, Trans tb, f64 beta, Mat C);
+/* Same contract, textbook triple loop. Obviously correct, slow: the oracle
+ * that tests compare gemm against. Never call it from model code. */
+void gemm_ref(f64 alpha, Mat A, Trans ta, Mat B, Trans tb, f64 beta, Mat C);
 
 /* y = alpha * op(A) * x + beta * y */
 void gemv(f64 alpha, Mat A, Trans ta, Vec x, f64 beta, Vec y);

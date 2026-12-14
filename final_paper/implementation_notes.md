@@ -11,7 +11,7 @@ and how it is tested. Updated after every function.
 
 Paper references: **[NIPS]** = Yu et al., NIPS 2008 (the PDF in `paper_sources/`).
 **[JN]** = Yu et al., J. Neurophysiol. 102:614–635 (2009), whose appendix holds
-the EM equations (to be added to `paper_sources/`).
+the EM equations (Eqs. A1–A10). It is in `paper_sources/`.
 
 ---
 
@@ -191,8 +191,196 @@ matrix, stride 5) to catch stride bugs, a non-symmetric `trace_prod` case,
 tr(AB) = tr(BA), and the Kahan demonstration. It passes under `-O3` and under
 ASan + UBSan.
 
+### 4b. Products: `gemm`, `gemv`, `syrk_t`, `mat_scale_rows/cols` — *Report weight: Med (gemm/syrk loop order + R-diagonal trick); High later, once Phase 7 benchmarks exist*
+
+| Function | Math | Paper use site | Cost |
+|---|---|---|---|
+| `gemm` | C ← α op(A) op(B) + βC | [JN] Eq. A6 K̄C̄′(C̄K̄C̄′+R̄)⁻¹; Eq. A8 Σₜ y:,t[⟨x:,t⟩′ 1] = Y X̂ᵀ | 2MNK |
+| `gemm_ref` | same, textbook triple loop | test oracle only | 2MNK |
+| `gemv` | y ← α op(A) x + βy | Eq. A6 (ȳ − d̄); Eq. A9 residuals | 2MN |
+| `syrk_t` | C ← α AᵀA + βC (lower half computed, mirrored) | C′R⁻¹C = (R^{-½}C)′(R^{-½}C) inside Eq. A6 after Woodbury | nk(k+1) ≈ half a gemm |
+| `mat_scale_rows/cols` | diag(d)A, A diag(d) | R⁻¹C with diagonal R (Eqs. A6, A9) | MN |
+
+**Algorithm: loop order is the whole story (column-major).**
+`MAT(m,i,j) = data[i + j·stride]`, so walking i (down a column) is stride 1.
+- **op(A) = A (NN, NT): j-k-i "axpy" form.**
+  `for j, for k: b = α·opB(k,j); C[:,j] += A[:,k]·b`
+  The inner loop reads one column of A and writes one column of C, both
+  contiguous. B is used only one scalar per (k, j), so its transpose flag
+  costs nothing. NT is the M-step's Y X̂ᵀ case.
+- **op(A) = Aᵀ (TN, TT): i-j-k "dot" form.**
+  `C[i,j] += α⟨A[:,i], opB(:,j)⟩`
+  Row i of Aᵀ is column i of A, so it is contiguous. In TN, B's column j is
+  contiguous too. In TT, B is read along row j, which is stride `B.stride`.
+  That is the only strided case, and GPFA never uses it on large matrices.
+- **gemm_ref:** `C[i,j] += α Σₖ opA(i,k) opB(k,j)` with the macro
+  `OP(M,t,r,c) = t ? M[c,r] : M[r,c]`. It is slow, but obviously correct.
+
+**Design decisions**
+- **gemm_ref + specialized gemm** (rejected: one naive loop; all-4 fully
+  tuned now). The reference is the oracle in tests, and stays the oracle
+  after Phase 7 blocking/micro-kernels. *Note:* the plan was "specialize
+  NN/TN, index NT/TT". NT turned out to need only one index swap in the
+  scalar opB(k,j), so it got the fast j-k-i form for free.
+- **Accelerate (`ACCEL=1`) is a check, never the implementation.** gemm
+  always runs our code. Under `ACCEL=1`, `test_gemm_random_vs_reference`
+  also calls `cblas_dgemm` and requires agreement to 1e-12. *To do in
+  Phase 7:* benchmarks should time `cblas_dgemm` as a baseline next to our
+  gemm (GFLOP/s = 2MNK / t).
+- **Plain sums, not Kahan** (unlike `vec_dot`). The error bound is
+  |fl(AB) − AB| ≲ K·ε·|A||B| (Higham, *Accuracy and Stability of Numerical
+  Algorithms*, §3.5), with ε = 2⁻⁵³ ≈ 1.1e-16. For K ≤ a few hundred that is
+  ~1e-14 relative, which is negligible next to EM convergence tolerances.
+  Kahan would cost ~4× the flops and stop the axpy form vectorizing. It
+  also matches what BLAS does, so cblas comparisons are like for like.
+- **β = 0 means *set*, not multiply.** IEEE says 0·NaN = NaN, and outputs
+  are often fresh arena memory (debug builds poison it with 0xFF bytes, which
+  is a NaN). This is the BLAS convention, and it is tested with NaN-filled
+  outputs.
+- **Edge cases:**
+  - α = 0 skips the product, leaving C = βC.
+  - K = 0 also leaves C = βC.
+  - An empty M or N does nothing.
+- **Aliasing:** ASSERT that C's base pointer is not A's or B's (gemm,
+  syrk_t), and y ≠ x (gemv). Partial overlap is not detected.
+  `mat_scale_rows/cols` explicitly allow B = A, because element-wise ops are
+  safe in place.
+- **syrk_t reads only C's lower triangle** for the β term (C is assumed
+  symmetric). Its output is *exactly* symmetric, because the mirror is a copy
+  rather than a recomputation. That matters downstream, since Cholesky
+  needs exact symmetry.
+- **Why the R-diagonal functions matter (Report-worthy).** R is q×q but
+  diagonal (FA noise model, [JN] Eq. A2). Forming R⁻¹ densely costs q²
+  memory and makes R⁻¹C a q²p gemm. `mat_scale_rows` does it in qp.
+  Similarly, C′R⁻¹C becomes `scale_rows` with r^{-½} followed by `syrk_t`:
+  qp + qp² instead of q²p + qp².
+
+**Tests:** `test_linalg.c`, all 10/10 passing under `-O3`, DEBUG
+(ASan + UBSan), and ACCEL.
+- `test_gemm_small`: the hand-worked product [1 2 3; 4 5 6]·[7 8; 9 10; 11 12]
+  = [58 64; 139 154], checked in all 4 transpose cases (passing pretransposed
+  copies) for both gemm and gemm_ref. It also checks β = 0 with a NaN-filled
+  C, the α/β combination, α = 0, and K = 0.
+- `test_gemm_random_vs_reference`: 37×53×29 (odd sizes, which will catch
+  block-edge bugs in Phase 7), all 4 cases, α = 0.7, β = −1.3. Every operand
+  is a strided view (stride = rows + 3, offset (1,1)). It compares against
+  gemm_ref, and against cblas_dgemm under ACCEL, to 1e-12 relative.
+- `test_products`:
+  - gemv (both cases) against gemm_ref on a 1-column matrix, plus β = 0 with
+    NaN.
+  - syrk_t against gemm_ref(TRANS, NO_TRANS), on both triangles, with an
+    exact-symmetry check and β = 0 with NaN.
+  - scale_rows/cols against gemm with an explicit diag(d), including in
+    place.
+- **Mutation check:** breaking the TT branch made both gemm tests fail, so
+  the tests are not vacuous.
+
+### 4c. Cholesky family — *Report weight: High (log-det via Cholesky, solve-not-invert, the inverse algorithm, no jitter); Med for trsm details*
+
+| Function | Math | Paper use site | Cost (flops) |
+|---|---|---|---|
+| `chol_inplace` | A = LLᵀ, L overwrites A, upper part set to 0 | every SPD matrix below | n³/3 |
+| `trsm_lower` | solve LX = B (forward substitution) | Eq. A7 quadratic form; Woodbury E-step W = L_S⁻¹G | n²m |
+| `trsm_lower_t` | solve LᵀX = B (back substitution) | second half of `chol_solve` | n²m |
+| `chol_solve` | AX = B via LZ = B, then LᵀX = Z | Eq. A6 posterior mean; Eq. A8 [C d] = Σyx·Sxx⁻¹ | 2n²m |
+| `chol_logdet` | log\|A\| = 2 Σᵢ log Lᵢᵢ | Eq. A7 log-likelihood; log\|Kᵢ\|, log\|Σ\| | n |
+| `chol_inverse` | A⁻¹ = WᵀW, W = L⁻¹, computed in place in Ainv | Eq. A5 Σ, the inverse *is* the output | ⅔n³ |
+| `spd_inverse_logdet` | scratch copy → chol → logdet → inverse | Eq. 3 Kᵢ⁻¹ (dense path); E-step Σ | n³ |
+
+References: Golub & Van Loan, *Matrix Computations* 4th ed., §4.2 (Cholesky)
+and §3.1 (triangular systems); Higham, *Accuracy and Stability*, ch. 10.
+
+**Algorithms**
+- **Cholesky, left-looking.** Column j is finished using only the earlier
+  columns:
+  - L_jj = √(A_jj − Σ_{k<j} L_jk²)
+  - L_ij = (A_ij − Σ_{k<j} L_ik L_jk) / L_jj
+  - Implemented as two stride-1 passes per column: for each k < j,
+    `a[j:] −= L[j:,k]·L_jk` (axpy); then √ and divide.
+  - The pivot s is the Schur complement of the leading j×j block. It is > 0
+    for every j exactly when A is PD, which makes Cholesky the cheapest PD
+    test there is.
+- **Forward substitution (`trsm_lower`), axpy order.**
+  `b[k] /= L_kk; b[k+1:] −= b[k]·L[k+1:,k]`. Once b[k] is final, its
+  contribution is removed from all later rows, walking down column k.
+- **Back substitution (`trsm_lower_t`), dot order.**
+  `b[i] = (b[i] − ⟨L[i+1:,i], b[i+1:]⟩)/L_ii`. Row i of Lᵀ is column i of L,
+  so this is also stride 1. Both solves touch only contiguous memory.
+- **Inverse (option B, in place).** A⁻¹ = (LLᵀ)⁻¹ = L⁻ᵀL⁻¹ = WᵀW.
+  1. W = L⁻¹, lower triangular, written into Ainv's lower part. Column j
+     solves Lw = eⱼ, and since w[0:j] = 0 the substitution starts at row j.
+  2. Compute lower(WᵀW) *in place*, using
+     (WᵀW)ᵢⱼ = Σ_{k≥i} W_ki W_kj for i ≥ j (since W_ki = 0 for k < i).
+     That is a dot of two contiguous partial columns.
+  3. Mirror the lower triangle to the upper.
+
+  **Why in place is legal:** go j ascending, and i ascending within j. Entry
+  (i,j) overwrites W_ij. Later entries in column j read only W_kj for
+  k ≥ i+1, and later columns j′ > j never read column j. *Demonstrated:*
+  running i descending corrupts the result, and both inverse tests fail.
+
+**Design decisions**
+- **Solve, don't invert** (`chol_solve` for A6 and A8). Two triangular
+  solves cost 2n² per right-hand side, the same as multiplying by a stored
+  A⁻¹, but skip the n³ inverse, and they are backward stable: the computed
+  x solves (A + δA)x = b with ‖δA‖ ≲ cₙ ε ‖A‖ (Higham Thm 10.4). Multiplying
+  by a computed inverse carries no such guarantee. We form an inverse only
+  where it *is* the output: Σ in Eq. A5, and Kᵢ⁻¹.
+- **Log-det from the factor, never det().** det of a pT ≈ 1000 covariance
+  leaves f64's range (~10^±308) long before its log does. The test scales
+  a 37×37 matrix by 10³: det would change by 10¹¹¹, yet the log-det moves
+  by exactly 37·log 10³.
+- **Inverse via WᵀW** (rejected: Ainv = I then chol_solve, about 2n³ flops,
+  3× slower, and it ignores the zeros in I). The planned scratch buffer
+  turned out to be unnecessary (see the in-place argument above). The
+  result is exactly symmetric, because it is mirrored rather than computed
+  twice.
+- **No jitter retry** (rejected: an automatic εI retry, or an opt-in flag).
+  GPFA's matrices are PD *by construction*:
+  - Kᵢ has σ²ₙ = 10⁻³ added to its diagonal (Eq. 3).
+  - Σ⁻¹ = K̄⁻¹ + (PSD term).
+  - C̄K̄C̄′ + R̄ has R diagonal and positive.
+
+  So a failure signals a bug, such as R collapsing to 0 or a NaN from
+  upstream, and silently adding jitter would hide it. It would also make the
+  returned log-det belong to A + εI. Instead the function returns j+1 and
+  sets *logdet = NaN.
+- **Failure index = j+1** when the pivot s ≤ 0 *or* is not finite. The test
+  is written `!(s > 0)` so NaN fails too. Columns < j are already
+  overwritten at that point.
+- **Strict upper triangle zeroed**, so L is a clean Mat that can go straight
+  into gemm. This costs O(n²) (rejected: LAPACK's behavior of leaving A's
+  upper half in place).
+- **`spd_inverse_logdet` copies A to scratch first**, so A is untouched and
+  `Ainv` may *be* A (an in-place inverse; tested).
+- **Accelerate is tests-only**: dpotrf and dpotri compared under `ACCEL=1`.
+  Gotcha: Accelerate includes `<complex.h>`, whose macro `I` broke a test
+  variable named `I` (renamed to `Id`).
+
+**Tests:** all pass under -O3, ASan + UBSan, and ACCEL.
+- `test_cholesky`:
+  - The textbook 3×3 [4 12 −16; 12 37 −43; −16 −43 98] gives
+    L = [2 0 0; 6 1 0; −8 5 3], with log-det = log 36.
+  - A random SPD G Gᵀ + nI with n = 37, as a strided view: ‖LLᵀ − A‖ <
+    1e-14 relative, and the upper triangle is exactly 0.
+  - log\|10³A\| = log\|A\| + n log 10³, and log\|2.5 I\| = n log 2.5.
+  - dpotrf agreement under ACCEL.
+  - Failure index: a symmetric 4×4 with a positive diagonal whose leading
+    2×2 is PD but whose 3×3 is not returns exactly 3, showing that a
+    positive diagonal does not imply PD.
+  - NaN input returns 1, and n = 0 gives log-det 0.
+- `test_solves_and_inverse`:
+  - Residuals of both trsm solves and of chol_solve (n = 37, m = 5, strided).
+  - A·Ainv = I < 1e-13, with Ainv pre-filled with NaN so every entry must be
+    written.
+  - Ainv is exactly symmetric.
+  - The inverse matches chol_solve(L, I), two different algorithms.
+  - dpotri agreement under ACCEL.
+  - spd_inverse_logdet leaves A untouched, works in place, and on failure
+    returns 3 with log-det NaN.
+
 ---
 
 ## Open issues / to decide later
-- Add [JN] (J. Neurophysiol. 2009) to `paper_sources/` before Phase 3/4.
-  [NIPS] has no E-step, M-step, log-likelihood or τ-gradient formulas.
+- Phase 7: benchmark gemm against cblas_dgemm (GFLOP/s), per the ACCEL
+  decision in §4b.

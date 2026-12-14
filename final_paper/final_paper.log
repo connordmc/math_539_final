@@ -1,4 +1,4 @@
-This is pdfTeX, Version 3.141592653-2.6-1.40.26 (TeX Live 2024) (preloaded format=pdflatex 2024.12.13)  13 DEC 2026 12:22
+This is pdfTeX, Version 3.141592653-2.6-1.40.26 (TeX Live 2024) (preloaded format=pdflatex 2024.12.13)  13 DEC 2026 14:38
 entering extended mode
  restricted \write18 enabled.
  file:line:error style messages enabled.
@@ -645,6 +645,7 @@ Package caption Info: hyperref package is loaded.
 Package caption Info: End \AtBeginDocument code.
 Package csquotes Info: Making character " active on input line 34.
 Package hyperref Info: Link coloring OFF on input line 34.
+ (./final_paper.out) (./final_paper.out)
 \@outlinefile=\write4
 \openout4 = `final_paper.out'.
 
@@ -655,63 +656,33 @@ File: umsa.fd 2013/01/14 v3.01 AMS symbols A
 LaTeX Font Info:    Trying to load font information for U+msb on input line 36.
  (/usr/local/texlive/2024/texmf-dist/tex/latex/amsfonts/umsb.fd
 File: umsb.fd 2013/01/14 v3.01 AMS symbols B
-)
-No file final_paper.toc.
+) (./final_paper.toc)
 \tf@toc=\write5
 \openout5 = `final_paper.toc'.
 
-[1
+ [1
 
-{/usr/local/texlive/2024/texmf-var/fonts/map/pdftex/updmap/pdftex.map}]
-/Users/connormclaughlin/LaTeX_Projects/fall26/Math 539/final_project/final_paper/final_paper.tex:63: Missing $ inserted.
-<inserted text> 
-                $
-l.63 Testing for rng is in test_
-                                rng, which checks the xoshiro output against...
-I've inserted a begin-math/end-math symbol since I think
-you left one out. Proceed, with fingers crossed.
-
-/Users/connormclaughlin/LaTeX_Projects/fall26/Math 539/final_project/final_paper/final_paper.tex:63: Missing $ inserted.
-<inserted text> 
-                $
-l.63 ...m in [0, 1), checks mean and var over $10^
-                                                  6$ draws and that the shuf...
-I've inserted a begin-math/end-math symbol since I think
-you left one out. Proceed, with fingers crossed.
-
-
-Overfull \hbox (336.4238pt too wide) in paragraph at lines 63--65
-[]\OT1/cmr/m/n/12 Testing for rng is in test$[]\OML/cmm/m/it/12 ng; whichchecksthexoshirooutputagainstpublishedreferencevaluesforaknownstate; uniformin\OT1/cmr/m/n/12 [0\OML/cmm/m/it/12 ; \OT1/cmr/m/n/12 1)\OML/cmm/m/it/12 ; checksmeanandvarover$\OT1/cmr/m/n/12 10$[]$
- []
-
-[2] [3] (./final_paper.aux)
+{/usr/local/texlive/2024/texmf-var/fonts/map/pdftex/updmap/pdftex.map}] [2] [3] (./final_paper.aux)
  ***********
 LaTeX2e <2023-11-01> patch level 1
 L3 programming layer <2024-02-20>
  ***********
-
-
-Package rerunfilecheck Warning: File `final_paper.out' has changed.
-(rerunfilecheck)                Rerun to get outlines right
-(rerunfilecheck)                or use package `bookmark'.
-
-Package rerunfilecheck Info: Checksums for `final_paper.out':
-(rerunfilecheck)             Before: <no file>
-(rerunfilecheck)             After:  F371A17ED0E12923F6A9FFDE360A7DE2;1462.
+Package rerunfilecheck Info: File `final_paper.out' has not changed.
+(rerunfilecheck)             Checksum: F371A17ED0E12923F6A9FFDE360A7DE2;1462.
  ) 
 Here is how much of TeX's memory you used:
- 24935 strings out of 474116
- 463334 string characters out of 5743681
- 1934187 words of memory out of 5000000
- 46880 multiletter control sequences out of 15000+600000
- 566838 words of font info for 70 fonts, out of 8000000 for 9000
+ 24954 strings out of 474116
+ 463614 string characters out of 5743681
+ 1935187 words of memory out of 5000000
+ 46893 multiletter control sequences out of 15000+600000
+ 567145 words of font info for 71 fonts, out of 8000000 for 9000
  1141 hyphenation exceptions out of 8191
- 84i,6n,87p,499b,506s stack positions out of 10000i,1000n,20000p,200000b,200000s
-</usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmbx12.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmex10.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmmi12.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmmi8.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmr12.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmr17.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmr8.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmsy10.pfb>
-Output written on final_paper.pdf (3 pages, 97380 bytes).
+ 84i,6n,87p,501b,506s stack positions out of 10000i,1000n,20000p,200000b,200000s
+</usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmbx12.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmex10.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmmi12.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmr12.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmr17.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmr8.pfb></usr/local/texlive/2024/texmf-dist/fonts/type1/public/amsfonts/cm/cmsy10.pfb>
+Output written on final_paper.pdf (3 pages, 86134 bytes).
 PDF statistics:
- 85 PDF objects out of 1000 (max. 8388607)
- 63 compressed objects within 1 object stream
+ 113 PDF objects out of 1000 (max. 8388607)
+ 93 compressed objects within 1 object stream
  21 named destinations out of 1000 (max. 500000)
- 13 words of extra memory for PDF output out of 10000 (max. 10000000)
+ 77 words of extra memory for PDF output out of 10000 (max. 10000000)
 

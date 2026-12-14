@@ -259,145 +259,372 @@ f64 vec_dot(Vec x, Vec y)
 /* BLAS-like products                                                        */
 /* ======================================================================== */
 
+/*
+ * Shared GEMM contract:  C = alpha * op(A) * op(B) + beta * C
+ *   op(A) is M x K, op(B) is K x N, C is M x N.
+ * Paper use sites ([JN] Appendix): Eq. A6  K C' (C K C' + R)^{-1}  and
+ * Eq. A8  sum_t y_t [<x_t>' 1]  (= Y Xhat^T, the NO_TRANS/TRANS case).
+ * Plain (non-Kahan) sums, like BLAS: error ~ K eps |A||B|.
+ */
+
+/* opA(i,k) for either transpose flag: (ta ? A[k,i] : A[i,k]). */
+#define OP(M, t, r, c) ((t) ? MAT(M, c, r) : MAT(M, r, c))
+
+/* Check shapes and aliasing, return the inner dimension K. */
+static i32 gemm_check(Mat A, Trans ta, Mat B, Trans tb, Mat C)
+{
+    i32 M = ta ? A.cols : A.rows, KA = ta ? A.rows : A.cols;
+    i32 KB = tb ? B.cols : B.rows, N = tb ? B.rows : B.cols;
+    ASSERT(C.rows == M && C.cols == N && KA == KB);
+    // C is written while A and B are still being read: they must not share
+    // storage. (Only exact-base aliasing is detected, not partial overlap.)
+    ASSERT(C.data != A.data || M * N == 0);
+    ASSERT(C.data != B.data || M * N == 0);
+    return KA;
+}
+
+/* C = beta * C, with beta == 0 meaning SET to zero: 0 * NaN = NaN, and C
+ * often holds uninitialized arena memory (0xFF poison = NaN in debug). */
+static void gemm_scale_beta(Mat C, f64 beta)
+{
+    if (beta == 0.0)      mat_set_zero(C);
+    else if (beta != 1.0) mat_scale(C, beta);
+}
+
+/* Textbook triple loop, the test oracle. i-j outer, k inner: each C[i,j]
+ * is one dot product of row i of op(A) with column j of op(B). Cost 2MNK. */
+void gemm_ref(f64 alpha, Mat A, Trans ta, Mat B, Trans tb, f64 beta, Mat C)
+{
+    i32 K = gemm_check(A, ta, B, tb, C);
+    gemm_scale_beta(C, beta);
+    if (alpha == 0.0) return;
+    for (i32 j = 0; j < C.cols; j++)
+        for (i32 i = 0; i < C.rows; i++) {
+            f64 s = 0.0;
+            for (i32 k = 0; k < K; k++) s += OP(A, ta, i, k) * OP(B, tb, k, j);
+            MAT(C, i, j) += alpha * s;
+        }
+}
+
+/*
+ * gemm: same arithmetic, loop order chosen per case so the innermost loop
+ * is stride 1 in column-major memory (OPTIMIZATION note (a)).
+ *   op(A) = A  (NN, NT): j-k-i "axpy" form   C[:,j] += A[:,k] * (alpha opB(k,j))
+ *                        A's column k and C's column j are both contiguous;
+ *                        opB(k,j) is one scalar per (k, j), so tb is free.
+ *   op(A) = A' (TN, TT): i-j-k "dot" form    C[i,j] += alpha <A[:,i], opB(:,j)>
+ *                        A's column i is contiguous; for TN so is B's column j,
+ *                        for TT B is read along row j (stride B.stride).
+ * Cost 2MNK flops. Blocking / micro-kernel come in Phase 7.
+ */
 void gemm(f64 alpha, Mat A, Trans ta, Mat B, Trans tb, f64 beta, Mat C)
 {
-#ifdef GPFA_USE_ACCELERATE
-    // REFERENCE PATH (verification only):
-    // cblas_dgemm(CblasColMajor, ta ? CblasTrans : CblasNoTrans,
-    //             tb ? CblasTrans : CblasNoTrans, C.rows, C.cols, K,
-    //             alpha, A.data, A.stride, B.data, B.stride, beta, C.data, C.stride);
-    // Tip: keep your own version callable as gemm_ref() so the test can
-    // compare both in the same binary.
-#endif
-    // Step 1: Work out the effective shapes:
-    //           op(A) is M x K, op(B) is K x N, C is M x N. ASSERT they agree.
-    // Step 2: If beta != 1, scale C by beta first (if beta == 0, SET C to 0
-    //         rather than multiply, so NaN garbage in C does not propagate).
-    // Step 3: Handle the 4 transpose cases. Simplest correct version:
-    //           C[i,j] += alpha * sum_k opA(i,k) * opB(k,j)
-    //         where opA(i,k) = ta ? A[k,i] : A[i,k], etc.
-    // Step 4 (OPTIMIZATION): specialise the NO_TRANS/NO_TRANS case in j-k-i
-    //         order (note (a)), then block it (c), then add a micro-kernel (d).
-    //         For TRANS A, the inner loop over k walks down column i of A,
-    //         which is contiguous, so it becomes a dot product.
-    // Cost: 2 M N K flops.
+    i32 K = gemm_check(A, ta, B, tb, C);
+    gemm_scale_beta(C, beta);
+    if (alpha == 0.0) return;
+
+    if (!ta) {
+        for (i32 j = 0; j < C.cols; j++) {
+            f64 *c = &MAT(C, 0, j);
+            for (i32 k = 0; k < K; k++) {
+                f64 b = alpha * OP(B, tb, k, j);
+                const f64 *a = &MAT(A, 0, k);
+                for (i32 i = 0; i < C.rows; i++) c[i] += a[i] * b;
+            }
+        }
+    } else {
+        for (i32 j = 0; j < C.cols; j++)
+            for (i32 i = 0; i < C.rows; i++) {
+                const f64 *a = &MAT(A, 0, i);   // column i of A = row i of A'
+                f64 s = 0.0;
+                if (!tb) {
+                    const f64 *b = &MAT(B, 0, j);
+                    for (i32 k = 0; k < K; k++) s += a[k] * b[k];
+                } else {
+                    for (i32 k = 0; k < K; k++) s += a[k] * MAT(B, j, k);
+                }
+                MAT(C, i, j) += alpha * s;
+            }
+    }
 }
 
+/* y = beta * y, with beta == 0 meaning SET (same NaN reasoning as gemm). */
+static void vec_scale_beta(Vec y, f64 beta)
+{
+    if (beta == 0.0)      memset(y.data, 0, (size_t)y.n * sizeof(f64));
+    else if (beta != 1.0) for (i32 i = 0; i < y.n; i++) y.data[i] *= beta;
+}
+
+/*
+ * y = alpha * op(A) * x + beta * y.   A is M x N.
+ *   NO_TRANS (y: M, x: N): column-axpy form, y += A[:,j] * (alpha x[j]).
+ *   TRANS    (y: N, x: M): dot form, y[j] += alpha <A[:,j], x>.
+ * Both have a stride-1 inner loop. Use: Eq. A6's (y - d) applied to a
+ * matrix, Eq. A9 residuals. Cost 2MN.
+ */
 void gemv(f64 alpha, Mat A, Trans ta, Vec x, f64 beta, Vec y)
 {
-    // NO_TRANS: y = beta y; for j: { xj = alpha*x[j]; for i: y[i] += A[i,j]*xj }
-    //           (column axpy form, stride 1 inner loop.)
-    // TRANS   : y[j] = beta*y[j] + alpha * dot(A[:,j], x)   (dot form, stride 1.)
-    // Cost: 2 M N.
+    ASSERT(x.n == (ta ? A.rows : A.cols));
+    ASSERT(y.n == (ta ? A.cols : A.rows));
+    ASSERT(y.data != x.data || y.n == 0);
+    vec_scale_beta(y, beta);
+    if (alpha == 0.0) return;
+
+    if (!ta) {
+        for (i32 j = 0; j < A.cols; j++) {
+            f64 xj = alpha * x.data[j];
+            const f64 *a = &MAT(A, 0, j);
+            for (i32 i = 0; i < A.rows; i++) y.data[i] += a[i] * xj;
+        }
+    } else {
+        for (i32 j = 0; j < A.cols; j++) {
+            const f64 *a = &MAT(A, 0, j);
+            f64 s = 0.0;
+            for (i32 i = 0; i < A.rows; i++) s += a[i] * x.data[i];
+            y.data[j] += alpha * s;
+        }
+    }
 }
 
+/*
+ * C = alpha * A' A + beta * C,  A n x k, C k x k symmetric.
+ * Only the lower triangle (i >= j) is computed, each entry one dot product
+ * of two contiguous columns, then mirrored. Only C's lower triangle is
+ * READ for the beta term: C is assumed symmetric on entry.
+ * Use: C' R^{-1} C with diagonal R, as (R^{-1/2} C)'(R^{-1/2} C):
+ *   B = diag(R^{-1/2}) C (mat_scale_rows), then syrk_t(1, B, 0, out).
+ * Cost n k(k+1) flops, about half of gemm(TRANS, NO_TRANS).
+ */
 void syrk_t(f64 alpha, Mat A, f64 beta, Mat C)
 {
-    // Computes C = alpha * A^T A + beta * C,  with A n x k and C k x k.
-    // Step 1: For j in 0..k-1, for i in j..k-1 (lower triangle only):
-    //            C[i,j] = beta*C[i,j] + alpha * dot(A[:,i], A[:,j]).
-    //         Both columns are contiguous, so this is pure dot products.
-    // Step 2: Mirror the lower triangle to the upper.
-    // Cost: n k^2 flops (half of a GEMM).
-    // Use: C^T R^{-1} C with diagonal R: first B = diag(R^{-1/2}) C
-    //      (mat_scale_rows), then syrk_t(1, B, 0, out).
+    ASSERT(C.rows == A.cols && C.cols == A.cols);
+    ASSERT(C.data != A.data || C.rows == 0);
+    i32 n = A.rows, k = A.cols;
+    for (i32 j = 0; j < k; j++) {
+        const f64 *aj = &MAT(A, 0, j);
+        for (i32 i = j; i < k; i++) {
+            const f64 *ai = &MAT(A, 0, i);
+            f64 s = 0.0;
+            for (i32 t = 0; t < n; t++) s += ai[t] * aj[t];
+            f64 old = (beta == 0.0) ? 0.0 : beta * MAT(C, i, j);
+            MAT(C, i, j) = old + alpha * s;
+        }
+    }
+    for (i32 j = 1; j < k; j++)
+        for (i32 i = 0; i < j; i++) MAT(C, i, j) = MAT(C, j, i);
 }
 
+/* B = A diag(d):  B[:,j] = d[j] A[:,j].  B may be A (element-wise, so
+ * in place is safe). Cost MN. */
 void mat_scale_cols(Mat B, Mat A, Vec d)
 {
-    // B[:,j] = d[j] * A[:,j]   (B may alias A)
+    ASSERT(B.rows == A.rows && B.cols == A.cols && d.n == A.cols);
+    for (i32 j = 0; j < A.cols; j++) {
+        f64 dj = d.data[j];
+        for (i32 i = 0; i < A.rows; i++) MAT(B, i, j) = dj * MAT(A, i, j);
+    }
 }
 
+/* B = diag(d) A:  B[i,j] = d[i] A[i,j].  B may be A.
+ * Use: R^{-1} C with R diagonal (q x q never formed), Eqs. A6, A9.
+ * Cost MN. */
 void mat_scale_rows(Mat B, Vec d, Mat A)
 {
-    // B[i,j] = d[i] * A[i,j]   (B may alias A)
-    // Use: R^{-1} C with R diagonal: never form R^{-1} as a q x q matrix.
+    ASSERT(B.rows == A.rows && B.cols == A.cols && d.n == A.rows);
+    for (i32 j = 0; j < A.cols; j++)
+        for (i32 i = 0; i < A.rows; i++) MAT(B, i, j) = d.data[i] * MAT(A, i, j);
 }
 
 /* ======================================================================== */
 /* Cholesky family                                                           */
 /* ======================================================================== */
 
+/*
+ * Paper use sites ([JN] Appendix): every SPD inverse, solve and log-det.
+ *   Eq. A5  Sigma = (Kbar^{-1} + I kron C'R^{-1}C)^{-1}   chol_inverse
+ *   Eq. A6  E[x|y] (posterior mean)                      chol_solve
+ *   Eq. A7  log N(y; d, C K C' + R): log-det + quad form chol_logdet, trsm
+ *   Eq. A8  [C d] = Syx Sxx^{-1}                         chol_solve
+ *   Eq. 3   K_i^{-1}, log|K_i| (non-Toeplitz path)        spd_inverse_logdet
+ * Algorithms: Golub & Van Loan, Matrix Computations (4th ed.) §4.2 (Cholesky)
+ * and §3.1 (triangular systems). Accelerate (dpotrf/dpotri) is used only in
+ * tests, as with gemm.
+ */
+
+/*
+ * A = L L^T, L lower triangular, overwriting A. Left-looking ("jik"):
+ *   L[j,j] = sqrt(A[j,j] - sum_{k<j} L[j,k]^2)
+ *   L[i,j] = (A[i,j] - sum_{k<j} L[i,k] L[j,k]) / L[j,j]      (i > j)
+ * Column j is built in two stride-1 passes:
+ *   1. a[j:] -= L[j:,k] * L[j,k]  for each earlier column k  (axpy)
+ *   2. L[j,j] = sqrt(a[j]),  a[j+1:] /= L[j,j]
+ * Returns 0, or j+1 if the pivot s at column j is <= 0 or not finite: the
+ * leading (j+1)x(j+1) block of A is not (numerically) PD. Columns < j are
+ * already overwritten by then. No jitter: GPFA's matrices are PD by
+ * construction (Eq. 3 adds sigma_n^2 to K), so failure means a bug.
+ * The strict upper triangle is set to 0, so L is a clean Mat.
+ * Cost n^3/3 flops. Blocked right-looking version = OPTIMIZATION (e).
+ */
 int chol_inplace(Mat A)
 {
-#ifdef GPFA_USE_ACCELERATE
-    // REFERENCE: dpotrf_("L", &n, A.data, &lda, &info); return info;
-#endif
-    // Column-oriented (left-looking) Cholesky, A = L L^T, lower triangle:
-    // for j = 0..n-1:
-    //   Step 1: s = A[j,j] - sum_{k<j} L[j,k]^2
-    //   Step 2: if s <= 0 (or not finite) return j+1. The matrix is not PD;
-    //           the caller can add jitter and retry.
-    //   Step 3: L[j,j] = sqrt(s)
-    //   Step 4: for i = j+1..n-1:
-    //             L[i,j] = (A[i,j] - sum_{k<j} L[i,k] L[j,k]) / L[j,j]
-    //   (Step 4 written column-wise: L[j+1:,j] -= L[j+1:,0:j] * L[j,0:j]^T,
-    //    which is a GEMV, then scale by 1/L[j,j].)
-    // Then zero the strict upper triangle (or just never read it).
-    // Cost: n^3 / 3 flops.
-    // OPTIMIZATION (e): blocked right-looking version with block size nb:
-    //   factor diagonal block -> TRSM the panel below -> SYRK/GEMM-update the
-    //   trailing submatrix. Almost all flops then run inside your fast GEMM.
+    ASSERT(A.rows == A.cols);
+    i32 n = A.rows;
+    for (i32 j = 0; j < n; j++) {
+        f64 *a = &MAT(A, 0, j);
+        for (i32 i = 0; i < j; i++) a[i] = 0.0;          // strict upper part
+
+        for (i32 k = 0; k < j; k++) {
+            f64 ljk = MAT(A, j, k);
+            const f64 *lk = &MAT(A, 0, k);
+            for (i32 i = j; i < n; i++) a[i] -= lk[i] * ljk;
+        }
+
+        f64 s = a[j];
+        if (!(s > 0.0) || !isfinite(s)) return j + 1;   // !(s > 0) also catches NaN
+        f64 ljj = sqrt(s);
+        a[j] = ljj;
+        for (i32 i = j + 1; i < n; i++) a[i] /= ljj;
+    }
     return 0;
 }
 
+/*
+ * Solve L X = B for X, overwriting B (forward substitution). Per column b:
+ *   for k: b[k] /= L[k,k];  b[k+1:] -= b[k] * L[k+1:,k]      (axpy, stride 1)
+ * Once b[k] is final, its contribution is removed from every later row.
+ * Cost n^2 flops per column of B.
+ */
 void trsm_lower(Mat L, Mat B)
 {
-    // Solve L X = B, overwrite B with X (forward substitution, column by column):
-    // for each column b of B:
-    //   for i = 0..n-1:  b[i] = (b[i] - sum_{k<i} L[i,k] b[k]) / L[i,i]
-    // Column-major friendly form ("axpy" order):
-    //   for k = 0..n-1: b[k] /= L[k,k]; b[k+1:] -= b[k] * L[k+1:,k]
-    // Cost: n^2 per right-hand side.
+    ASSERT(L.rows == L.cols && B.rows == L.rows);
+    ASSERT(B.data != L.data || B.rows * B.cols == 0);
+    i32 n = L.rows;
+    for (i32 c = 0; c < B.cols; c++) {
+        f64 *b = &MAT(B, 0, c);
+        for (i32 k = 0; k < n; k++) {
+            const f64 *lk = &MAT(L, 0, k);
+            f64 bk = (b[k] /= lk[k]);
+            for (i32 i = k + 1; i < n; i++) b[i] -= bk * lk[i];
+        }
+    }
 }
 
+/*
+ * Solve L^T X = B for X, overwriting B (back substitution). Per column b:
+ *   for i = n-1..0:  b[i] = (b[i] - <L[i+1:,i], b[i+1:]>) / L[i,i]
+ * Row i of L^T is column i of L, so the dot product is stride 1.
+ * Cost n^2 flops per column of B.
+ */
 void trsm_lower_t(Mat L, Mat B)
 {
-    // Solve L^T X = B (back substitution), overwrite B:
-    // for i = n-1..0:  b[i] = (b[i] - sum_{k>i} L[k,i] b[k]) / L[i,i]
-    // Here the inner sum walks down column i of L, which is contiguous: good.
+    ASSERT(L.rows == L.cols && B.rows == L.rows);
+    ASSERT(B.data != L.data || B.rows * B.cols == 0);
+    i32 n = L.rows;
+    for (i32 c = 0; c < B.cols; c++) {
+        f64 *b = &MAT(B, 0, c);
+        for (i32 i = n - 1; i >= 0; i--) {
+            const f64 *li = &MAT(L, 0, i);
+            f64 s = b[i];
+            for (i32 k = i + 1; k < n; k++) s -= li[k] * b[k];
+            b[i] = s / li[i];
+        }
+    }
 }
 
+/*
+ * Solve A X = B with A = L L^T, overwriting B:  L Z = B, then L^T X = Z.
+ * Never form A^{-1} just to multiply by it: two solves cost 2 n^2 per column
+ * (the same as one multiply by A^{-1}) without the n^3 inverse, and are
+ * backward stable. Form the inverse only when it IS the output (Sigma).
+ */
 void chol_solve(Mat L, Mat B)
 {
-    // A X = B with A = L L^T:
-    //   trsm_lower(L, B);     // L  Z = B
-    //   trsm_lower_t(L, B);   // L^T X = Z
-    // NEVER form A^{-1} just to multiply by it. Solves are cheaper and more
-    // accurate. Only form an inverse when the inverse itself is needed (e.g.
-    // Sigma, the posterior covariance, IS the inverse we want).
+    trsm_lower(L, B);
+    trsm_lower_t(L, B);
 }
 
+/*
+ * log|A| = log|L|^2 = 2 sum_i log L[i,i]. Sums logs, never forms det():
+ * det of a pT ~ 1000 covariance overflows or underflows f64
+ * (range ~1e+-308) long before its log does.
+ */
 f64 chol_logdet(Mat L)
 {
-    // 2 * sum_i log(L[i,i]).  Never compute det() directly: it overflows or
-    // underflows for pT ~ 1000.
-    return 0.0;
+    ASSERT(L.rows == L.cols);
+    f64 s = 0.0;
+    for (i32 i = 0; i < L.rows; i++) s += log(MAT(L, i, i));
+    return 2.0 * s;
 }
 
+/*
+ * A^{-1} = L^{-T} L^{-1} = W^T W  with W = L^{-1}, computed IN Ainv:
+ *  1. W = L^{-1}, lower triangular, into Ainv's lower part. Column j solves
+ *     L w = e_j. w[0:j] = 0, so forward substitution starts at row j.
+ *     About n^3/3 flops.
+ *  2. Lower triangle of W^T W in place. For i >= j,
+ *        (W^T W)[i,j] = sum_{k >= i} W[k,i] W[k,j]   (W[k,i] = 0 for k < i),
+ *     a dot of two contiguous partial columns. Going j ascending, i ascending:
+ *     entry (i,j) overwrites W[i,j], which no later entry reads (column j is
+ *     only read from row i+1 on; later columns read columns >= j+1).
+ *     About n^3/3 flops.
+ *  3. Mirror lower -> upper: Ainv is exactly symmetric.
+ * Total about 2n^3/3, vs about 2n^3 for chol_solve(L, I). No scratch.
+ */
 void chol_inverse(Mat L, Mat Ainv)
 {
-#ifdef GPFA_USE_ACCELERATE
-    // REFERENCE: copy L into Ainv; dpotri_("L", ...); then mirror lower->upper.
-#endif
-    // Option A (simple): Ainv = I, then chol_solve(L, Ainv).   Cost: ~ n^3.
-    // Option B (faster, ~ n^3/3 + n^3/3):
-    //   1. W = L^{-1} by forward-substituting the identity (W is lower
-    //      triangular, so skip the zeros).
-    //   2. Ainv = W^T W (a SYRK-like product of triangular matrices).
-    // Afterwards call mat_symmetrize(Ainv).
+    ASSERT(L.rows == L.cols && Ainv.rows == L.rows && Ainv.cols == L.cols);
+    ASSERT(Ainv.data != L.data || L.rows == 0);
+    i32 n = L.rows;
+
+    // 1. W = L^{-1}
+    for (i32 j = 0; j < n; j++) {
+        f64 *w = &MAT(Ainv, 0, j);
+        for (i32 i = 0; i < n; i++) w[i] = 0.0;
+        w[j] = 1.0;
+        for (i32 k = j; k < n; k++) {
+            const f64 *lk = &MAT(L, 0, k);
+            f64 wk = (w[k] /= lk[k]);
+            for (i32 i = k + 1; i < n; i++) w[i] -= wk * lk[i];
+        }
+    }
+
+    // 2. lower(W^T W), in place
+    for (i32 j = 0; j < n; j++) {
+        const f64 *wj = &MAT(Ainv, 0, j);
+        for (i32 i = j; i < n; i++) {
+            const f64 *wi = &MAT(Ainv, 0, i);
+            f64 s = 0.0;
+            for (i32 k = i; k < n; k++) s += wi[k] * wj[k];
+            MAT(Ainv, i, j) = s;
+        }
+    }
+
+    // 3. mirror
+    for (i32 j = 1; j < n; j++)
+        for (i32 i = 0; i < j; i++) MAT(Ainv, i, j) = MAT(Ainv, j, i);
 }
 
+/*
+ * Ainv = A^{-1}, *logdet = log|A| (logdet may be NULL). A is untouched
+ * (it is copied to scratch first), so Ainv may BE A: an in-place inverse.
+ * Returns chol_inplace's info. On failure *logdet = NaN and Ainv is
+ * unspecified, with no jitter (see chol_inplace).
+ * Cost n^3/3 + 2n^3/3 = n^3.
+ */
 int spd_inverse_logdet(Mat A, Mat Ainv, f64 *logdet)
 {
-    // Step 1: ArenaTemp s = scratch_get(NULL, 0); L = mat_push_copy(s.arena, A);
-    // Step 2: info = chol_inplace(L). If info != 0, then (optionally) retry with
-    //         jitter: add eps*I, with eps = 1e-10 * trace(A)/n, growing by 10x up
-    //         to a few times; log a warning if jitter was needed.
-    // Step 3: if (logdet) *logdet = chol_logdet(L).
-    // Step 4: chol_inverse(L, Ainv).
-    // Step 5: temp_end(s); return info.
-    return 0;
+    ASSERT(A.rows == A.cols && Ainv.rows == A.rows && Ainv.cols == A.cols);
+    ArenaTemp s = scratch_get(NULL, 0);
+    Mat L = mat_push_copy(s.arena, A);
+    int info = chol_inplace(L);
+    if (info == 0) {
+        if (logdet) *logdet = chol_logdet(L);
+        chol_inverse(L, Ainv);
+    } else if (logdet) {
+        *logdet = NAN;
+    }
+    temp_end(s);
+    return info;
 }
 
 /* ======================================================================== */
